@@ -70,6 +70,11 @@ class GrpcBridge {
 
   void StopAsync() {
     stopped_ = true;
+    // No timer if StartAsync() was never called (bridges used only through
+    // CallSync) or the stream is already stopped. The destructor gets here too.
+    if (timer_ == nullptr) {
+      return;
+    }
     timer_->cancel();
     timer_.reset();
     RCLCPP_INFO(node_->get_logger(), "'%s' bridge stopped", node_->get_name());

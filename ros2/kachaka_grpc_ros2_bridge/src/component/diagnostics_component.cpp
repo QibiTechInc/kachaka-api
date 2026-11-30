@@ -43,15 +43,8 @@ class DiagnosticsComponent : public rclcpp::Node {
         kachaka_api::EmptyRequest, kachaka_api::GetRobotErrorCodeJsonResponse>>(
         this, std::bind(&kachaka_api::KachakaApi::Stub::GetRobotErrorCodeJson,
                         *stub_, _1, _2, _3));
-    kachaka_api::EmptyRequest request;
-    kachaka_api::GetRobotErrorCodeJsonResponse response;
-    get_robot_error_code_json_bridge_->CallSync(request, &response);
-    json response_dictionary;
-    response_dictionary = json::parse(response.json());
-    for (auto& element : response_dictionary) {
-      auto error_code = std::to_string(element[this->CODE].get<int>());
-      robot_error_dictionary_[error_code] = element;
-    }
+    // May fail while the Kachaka is unreachable; the converter below retries.
+    LoadErrorDictionary();
 
     diagnostic_bridge_ = std::make_unique<Ros2TopicBridge<
         kachaka_api::GetErrorResponse, diagnostic_msgs::msg::DiagnosticArray>>(
@@ -61,6 +54,11 @@ class DiagnosticsComponent : public rclcpp::Node {
     diagnostic_bridge_->SetConverter(
         [&, this](const kachaka_api::GetErrorResponse& grpc_msg,
                   diagnostic_msgs::msg::DiagnosticArray* ros2_msg) {
+          // Without the dictionary every error code would be dropped and the
+          // message would read as "no errors", so publish nothing.
+          if (!this->LoadErrorDictionary()) {
+            return false;
+          }
           ros2_msg->header.stamp = this->now();
           ros2_msg->header.frame_id = this->frame_prefix_;
 
@@ -123,6 +121,31 @@ class DiagnosticsComponent : public rclcpp::Node {
   DiagnosticsComponent& operator=(const DiagnosticsComponent&) = delete;
 
  private:
+  bool LoadErrorDictionary() {
+    if (error_dictionary_loaded_) {
+      return true;
+    }
+    kachaka_api::EmptyRequest request;
+    kachaka_api::GetRobotErrorCodeJsonResponse response;
+    const auto status = get_robot_error_code_json_bridge_->CallSync(
+        request, &response, std::chrono::seconds(5));
+    if (!status.ok()) {
+      return false;
+    }
+    const json response_dictionary =
+        json::parse(response.json(), nullptr, false);
+    if (response_dictionary.is_discarded()) {
+      RCLCPP_ERROR(get_logger(), "the error code dictionary is not valid JSON");
+      return false;
+    }
+    for (const auto& element : response_dictionary) {
+      auto error_code = std::to_string(element.at(CODE).get<int>());
+      robot_error_dictionary_[error_code] = element;
+    }
+    error_dictionary_loaded_ = true;
+    return true;
+  }
+
   const std::string CODE = "code";
   const std::string TITLE = "title";
   const std::string TITLE_EN = "title_en";
@@ -137,6 +160,7 @@ class DiagnosticsComponent : public rclcpp::Node {
   const std::string ERROR_TYPE_FATAL = "Fatal";
   const std::string ERROR_TYPE_CALL_FOR_SUPPORT = "CallForSupport";
   json robot_error_dictionary_;
+  bool error_dictionary_loaded_{false};
   std::string frame_prefix_;
   std::shared_ptr<kachaka_api::KachakaApi::Stub> stub_{nullptr};
   std::unique_ptr<Ros2TopicBridge<kachaka_api::GetErrorResponse,
